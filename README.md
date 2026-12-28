@@ -2,6 +2,8 @@
 
 面向 Windows 11 x64 的无线外设电量工具，使用 Rust 监测设备，按需加载 Tauri 2 和 Vue 3 界面。发布文件为 `dist\PowerShow.exe`，单文件免安装。界面使用系统的 Microsoft Edge WebView2 运行时，前端资源内嵌，无需本地服务器或联网。
 
+[下载最新版 PowerShow.exe](https://github.com/PesonJohn/Powershow/releases/latest/download/PowerShow.exe) · [查看版本说明与 SHA-256 校验文件](https://github.com/PesonJohn/Powershow/releases)
+
 ![设备总览](docs/overview-v3.png)
 
 ## 日常使用
@@ -24,6 +26,14 @@
 - Xbox 的蓝牙配对记录和接收器连接分开显示。蓝牙条目的“未连接”只代表蓝牙链路，系统记录不参与实时提醒。只插入接收器不会自动把手柄标为在线。
 - EVO80 的接收器已识别。Windows 没有提供百分比，电量请求在发送阶段超时，当前显示“查询超时”。该状态不表示键盘未连接。
 - 蓝牙外设由 Windows 提供连接状态。标准蓝牙电池服务不可用时，尝试系统属性或标准 HID。未连接时显示的“系统记录”可能是上次连接时的数值。已连接时的上报频率也取决于设备和系统。
+
+## 发布新版本
+
+1. 在 `p_dev` 开发。准备发布时同步提高 `package.json`、`Cargo.toml` 和 `tauri.conf.json` 中的版本号，例如 `0.6.1`。更新 README 版本号，运行 `npm install --package-lock-only` 和 `cargo check`，一并提交两个锁文件的变化。
+2. 合并到 `dev` 验证，通过后再合并到 `master` 并推送。GitHub Actions 比较推送前后的 `package.json` 版本，只在稳定版本号（`X.Y.Z`）提高时自动发布。
+3. 在 [Release PowerShow](https://github.com/PesonJohn/Powershow/actions/workflows/release.yml) 查看构建和测试进度。成功后会自动创建 `vX.Y.Z` 标签和 Release，附上 EXE 与 SHA-256 校验文件。无需手动打标签。
+
+如构建失败，修复后可在该工作流页面选择 **Run workflow**，从 `master` 重试。已存在的标签会跳过，不会覆盖已发布版本。
 
 ## 构建与检查
 

@@ -1,0 +1,106 @@
+name: Release PowerShow
+
+on:
+  push:
+    branches: [master]
+    paths: [package.json]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: powershow-release-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/master'
+    runs-on: windows-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check release version
+        id: version
+        env:
+          BEFORE: ${{ github.event.before }}
+        shell: pwsh
+        run: |
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          if ($version -notmatch '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$') {
+            throw "Expected a stable version (X.Y.Z), got $version"
+          }
+          if ($env:BEFORE -and $env:BEFORE -ne ('0' * 40)) {
+            $previous = git show "${env:BEFORE}:package.json" | ConvertFrom-Json
+            if ($LASTEXITCODE -or !$previous.version) { throw 'Cannot read previous version' }
+            if ([version]$version -le [version]$previous.version) {
+              Write-Host 'Version did not increase. Skipping release.'
+              exit 0
+            }
+          }
+          $tag = "v$version"
+          if (git tag --list $tag) {
+            Write-Host "$tag already exists. Skipping release."
+            exit 0
+          }
+          $tauri = (Get-Content tauri.conf.json -Raw | ConvertFrom-Json).version
+          $cargo = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          if ($LASTEXITCODE -or $version -ne $tauri -or $version -ne $cargo.packages[0].version) {
+            throw 'Check the versions in package.json, tauri.conf.json and Cargo.toml'
+          }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+
+      - uses: actions/setup-node@v6
+        if: steps.version.outputs.tag
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Build and test Windows x64
+        if: steps.version.outputs.tag
+        shell: pwsh
+        run: |
+          rustup update stable --no-self-update
+          if ($LASTEXITCODE) { throw 'Rust update failed' }
+          $env:RUSTUP_TOOLCHAIN = 'stable-x86_64-pc-windows-msvc'
+          ./scripts/build.ps1
+          cargo test --release --locked
+          if ($LASTEXITCODE) { throw 'Tests failed' }
+          $hash = (Get-FileHash dist/PowerShow.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  PowerShow.exe" | Set-Content dist/PowerShow.exe.sha256 -Encoding ascii
+
+      - uses: actions/upload-artifact@v4
+        if: steps.version.outputs.tag
+        with:
+          name: powershow-windows-x64
+          path: |
+            dist/PowerShow.exe
+            dist/PowerShow.exe.sha256
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    needs: build
+    if: needs.build.outputs.tag
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          name: powershow-windows-x64
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          sha256sum --check PowerShow.exe.sha256
+          gh release create "$TAG" PowerShow.exe PowerShow.exe.sha256 \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "PowerShow $TAG" --generate-notes \
+            --notes 'Windows 11 x64 用户请下载 PowerShow.exe，双击即可运行。需要 Microsoft Edge WebView2 运行时。'
