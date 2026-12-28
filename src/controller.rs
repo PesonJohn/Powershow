@@ -1,31 +1,29 @@
-//! Only decode native input reports. No output commands, mode changes or
-//! feature requests. See docs/v0.4.md for formats and hardware coverage.
+//! Native gamepads are decoded without issuing output reports.
 use crate::battery::{Charge, Level, Method, Reading, Source};
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Controller {
     DualSense,
     DualShock4,
     Switch,
 }
 impl Controller {
-    pub fn identify(vendor: u16, product: u16, page: u16, usage: u16) -> Option<Self> {
-        if page != 1 || !matches!(usage, 4 | 5) {
-            return None;
-        }
-        match (vendor, product) {
-            (0x054c, 0x0ce6 | 0x0df2) => Some(Self::DualSense),
-            (0x054c, 0x05c4 | 0x09cc) => Some(Self::DualShock4),
-            (0x057e, 0x2006 | 0x2007 | 0x2009) => Some(Self::Switch),
-            _ => None,
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::DualSense => "DualSense",
+            Self::DualShock4 => "DualShock 4",
+            Self::Switch => "Switch",
         }
     }
     pub fn parse(self, source: Source, data: &[u8]) -> Option<Reading> {
         let id = *data.first()?;
         let (index, bt) = match (self, source, id, data.len()) {
             (Self::DualSense, Source::Usb, 1, 64) => (53, false),
-            (Self::DualSense, Source::Bluetooth, 0x31, 78) => (54, true),
+            (Self::DualSense, Source::Bluetooth, 0x31, 78..) => (54, true),
             (Self::DualShock4, Source::Usb, 1, 64) => (30, false),
-            (Self::DualShock4, Source::Bluetooth, 0x11, 78) => (32, true),
+            (Self::DualShock4, Source::Bluetooth, 0x11..=0x19, 78..) if data[1] & 0x80 != 0 => {
+                (32, true)
+            }
             (Self::Switch, Source::Bluetooth | Source::Usb, 0x21 | 0x30, 49 | 64 | 362) => {
                 let v = data[2];
                 let stage = v >> 5;
@@ -47,7 +45,7 @@ impl Controller {
             }
             _ => return None,
         };
-        if bt && data[74..] != sony_crc(&data[..74]).to_le_bytes() {
+        if bt && data[74..78] != sony_crc(&data[..74]).to_le_bytes() {
             return None;
         }
         let status = data[index];
@@ -55,7 +53,7 @@ impl Controller {
         let charging = match (self, status >> 4, n) {
             (Self::DualSense, 0, 0..=10) => Charge::Discharging,
             (Self::DualSense, 1, 0..=10) => Charge::Charging,
-            (Self::DualSense, 2, _) => Charge::Full,
+            (Self::DualSense, 2, 0..=10) => Charge::Full,
             (Self::DualShock4, _, 11) if status & 16 != 0 => Charge::Full,
             (Self::DualShock4, _, 0..=10) if status & 16 != 0 => Charge::Charging,
             (Self::DualShock4, _, 0..=10) => Charge::Discharging,
@@ -68,6 +66,26 @@ impl Controller {
         };
         Some(Reading::Live(level, charging, Method::Sony))
     }
+}
+// No identity? Only accept a distinct Bluetooth header plus a valid Sony CRC.
+// A name, a generic 0x01 report or a USB packet length alone is insufficient.
+pub fn decode(profile: Option<Controller>, source: Source, data: &[u8]) -> Option<Reading> {
+    let parser = match profile {
+        Some(p) => p,
+        None if source == Source::Bluetooth => match data.first()? {
+            0x31 => Controller::DualSense,
+            0x11..=0x19 => Controller::DualShock4,
+            _ => return None,
+        },
+        None => return None,
+    };
+    parser.parse(source, data)
+}
+#[derive(Clone, Debug)]
+pub struct Diagnostic {
+    pub detail: String,
+    pub note: &'static str,
+    pub basic_sony: bool,
 }
 // Bluetooth input CRC includes the transaction byte removed by Windows.
 fn sony_crc(report: &[u8]) -> u32 {
@@ -151,7 +169,53 @@ mod tests {
         b[0] = 0x3f;
         b[2] = 0;
         assert_eq!(Controller::Switch.parse(Source::Bluetooth, &b), None);
-        assert_eq!(Controller::identify(0x054c, 0x0ce6, 1, 2), None);
-        assert_eq!(Controller::identify(0xffff, 0x0ce6, 1, 5), None);
+    }
+    #[test]
+    fn windows_ds4_large_input_preserves_crc_boundary() {
+        let mut b = [0u8; 547];
+        b[0] = 0x11;
+        b[1] = 0x80;
+        b[32] = 6;
+        // Independently calculated with zlib.crc32([0xa1] + first 74 bytes).
+        let crc = 0xbe73_a780u32.to_le_bytes();
+        b[74..78].copy_from_slice(&crc);
+        b[546] = 0xab;
+        for len in [78, 547] {
+            assert_eq!(
+                decode(None, Source::Bluetooth, &b[..len]),
+                Some(Reading::Live(
+                    Level::Approx(65),
+                    Charge::Discharging,
+                    Method::Sony
+                ))
+            );
+        }
+        assert_eq!(
+            decode(Some(Controller::DualSense), Source::Bluetooth, &b),
+            None
+        );
+        b[32] ^= 1;
+        assert_eq!(decode(None, Source::Bluetooth, &b), None);
+        b[0] = 1;
+        assert_eq!(decode(None, Source::Bluetooth, &b), None);
+    }
+    #[test]
+    fn unknown_models_need_an_identifiable_crc_checked_bluetooth_report() {
+        let mut b = [0u8; 78];
+        b[0] = 0x31;
+        b[54] = 0x14;
+        let crc = 0xb2b7_11e1u32.to_le_bytes();
+        b[74..].copy_from_slice(&crc);
+        assert_eq!(
+            decode(None, Source::Bluetooth, &b),
+            Some(Reading::Live(
+                Level::Approx(45),
+                Charge::Charging,
+                Method::Sony
+            ))
+        );
+        assert_eq!(decode(None, Source::Usb, &b), None);
+        assert_eq!(decode(None, Source::Bluetooth, &[0x30; 49]), None);
+        assert_eq!(decode(None, Source::Usb, &[1; 64]), None);
     }
 }

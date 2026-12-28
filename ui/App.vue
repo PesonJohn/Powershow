@@ -58,6 +58,7 @@ function move(delta:number){
   order.value=[...ids,...order.value.filter(k=>!ids.includes(k))]
   localStorage.setItem('order',JSON.stringify(order.value))
 }
+const dateTime=(t:number)=>new Date(t*1000).toLocaleString('zh-CN',{hour12:false})
 async function send(action:'ready'|'refresh'|'toggleStartup'|'toggleAlerts'){
   try {await invoke('dispatch',{action})}
   catch {error.value='后台通信失败，请关闭窗口后重试。'}
@@ -149,7 +150,7 @@ onUnmounted(()=>{stop?.();window.removeEventListener('keydown',keys)})
           <Bell/><span>低电量提醒<small>确认使用电池且不高于 20% 时提醒，回升至 25% 后重置</small></span><i/>
         </button>
         <p class="note">关闭窗口后继续监测。右键托盘图标可退出程序。</p>
-        <p class="version">PowerShow · v{{state.version}}</p>
+        <p class="version">PowerShow · v{{state.version}} · {{state.localProfiles===null?'本地手柄规则无效，已使用内置库':state.localProfiles?'已载入 '+state.localProfiles+' 条手柄补充规则':'内置设备库'}}</p>
       </template>
       <template v-else-if="current">
         <div class="summary flex items-center gap-4">
@@ -166,6 +167,24 @@ onUnmounted(()=>{stop?.();window.removeEventListener('keydown',keys)})
           <span class="flex items-center gap-1"><BatteryCharging v-if="current.charging" :size="15"/>{{current.charge}}</span>
         </div>
         <p class="note">{{current.explain}}<template v-if="current.charge==='充电状态未知' || current.precision==='电量档位'"> 此读数不会触发低电量提醒。</template></p>
+        <details :key="current.id" class="battery-report">
+          <summary>电量报告<ChevronRight :size="16"/></summary>
+          <dl>
+            <div><dt>连接方式</dt><dd>{{current.source}}</dd></div>
+            <div><dt>最近检查</dt><dd>{{state.failed?'检查失败':state.updated?dateTime(state.updated):'等待读取'}}</dd></div>
+            <template v-if="current.status==='live'">
+              <div><dt>电量来源</dt><dd>{{current.caption}}</dd></div>
+              <div><dt>本次读数</dt><dd>{{current.value}} · {{current.precision}}</dd></div>
+              <div><dt>充电状态</dt><dd>{{current.charge}}</dd></div>
+            </template>
+            <template v-else>
+              <div><dt>本次结果</dt><dd>{{current.value}}</dd></div>
+              <div><dt>上次读数</dt><dd v-if="current.report.history">{{current.report.history.value}} · {{dateTime(current.report.history.at)}}</dd><dd v-else>暂无记录</dd></div>
+              <div v-if="current.report.system!==null"><dt>系统记录</dt><dd>{{current.report.system}}% · 时间未知</dd></div>
+            </template>
+            <div v-if="current.report.detail"><dt>接口信息</dt><dd>{{current.report.detail}}</dd></div>
+          </dl>
+        </details>
         <div class="actions flex items-center gap-2">
           <button class="icon" aria-label="设备上移" title="上移" :disabled="current===devices[0]" @click="move(-1)"><ArrowUp/></button>
           <button class="icon" aria-label="设备下移" title="下移" :disabled="current===devices.at(-1)" @click="move(1)"><ArrowDown/></button>

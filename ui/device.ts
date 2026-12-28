@@ -10,6 +10,11 @@ export type Device = {
   precision: string | null
   estimated: boolean
   low: boolean
+  report: {
+    history: {value: string; at: number} | null
+    system: number | null
+    detail: string | null
+  }
   caption: string
   value: string
   explain: string
@@ -22,4 +27,5 @@ export type Snapshot = {
   failed: boolean
   updated: number
   version: string
+  localProfiles?: number | null
 }

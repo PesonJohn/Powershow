@@ -93,6 +93,10 @@ impl History {
 }
 
 fn state_path(file: &str) -> Option<PathBuf> {
+    // Keep simulated readings and preferences out of the user's profile.
+    if cfg!(test) {
+        return None;
+    }
     Some(
         PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
             .join("PowerShow")
@@ -159,6 +163,7 @@ impl Model {
             }
             if !found.iter().any(|d| d.key == old.key) {
                 old.reading = Offline;
+                old.diagnostic = None;
                 found.push(old)
             }
         }
@@ -172,17 +177,20 @@ impl Model {
         let Some(found) = scan else {
             for d in &mut self.current {
                 d.reading = Unknown;
+                d.diagnostic = None;
             }
             return String::new();
         };
         if self.updated == 0 && self.history.is_empty() {
             if let Some(s) = state_path("battery-v1.txt").and_then(|p| fs::read_to_string(p).ok()) {
                 for d in &found {
-                    let index = match d.adapter {
-                        Some(Adapter::Logi) => 0,
-                        Some(Adapter::Razer) => 1,
-                        Some(Adapter::Evo) => 2,
-                        _ => continue,
+                    let Some(Adapter::Receiver(profile)) = d.adapter else {
+                        continue;
+                    };
+                    let Some(index) =
+                        crate::protocols::receiver(&profile.protocol).and_then(|p| p.legacy)
+                    else {
+                        continue;
                     };
                     if let Some(h) = s.lines().nth(index).and_then(History::parse) {
                         self.history.insert(history_key(&d.key), h);
@@ -204,11 +212,14 @@ impl Model {
         }
         alerts
     }
+    pub fn last_reading(&self, d: &Peripheral) -> Option<(Level, u64)> {
+        self.history.get(&history_key(&d.key)).and_then(|h| h.last)
+    }
     pub fn caption(&self, d: &Peripheral) -> String {
         if let Live(_, _, method) = d.reading {
             return method.title().into();
         }
-        if let Some((n, t)) = self.history.get(&history_key(&d.key)).and_then(|h| h.last) {
+        if let Some((n, t)) = self.last_reading(d) {
             return format!("上次 {} · {}", n.label(), age(t));
         }
         if let Some(n) = d.cached {
@@ -246,6 +257,7 @@ mod tests {
             source: crate::battery::Source::Bluetooth,
             kind: crate::battery::Kind::Other,
             adapter: None,
+            diagnostic: None,
             reading: r,
             cached: None,
         };

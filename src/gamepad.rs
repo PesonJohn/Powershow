@@ -23,8 +23,7 @@ fn percent(remaining: i32, full: i32) -> Option<u8> {
     Some(((i64::from(remaining) * 100 + full / 2) / full) as u8)
 }
 
-fn report(pad: &Gamepad) -> Option<Reading> {
-    let battery = pad.TryGetBatteryReport().ok()?;
+fn report(battery: windows::Devices::Power::BatteryReport, method: Method) -> Option<Reading> {
     let status = battery.Status().ok()?;
     if status == BatteryStatus::NotPresent {
         return None;
@@ -46,10 +45,56 @@ fn report(pad: &Gamepad) -> Option<Reading> {
             BatteryStatus::Discharging => Charge::Discharging,
             _ => Charge::Unknown,
         },
-        Method::Xbox,
+        method,
     ))
 }
 
+// RawGameController covers wireless controllers beyond the Xbox receiver.
+// Keys with more than one WGI candidate are deliberately left unassigned.
+pub fn wireless_reports() -> std::collections::HashMap<crate::database::Id, Reading> {
+    use std::collections::{HashMap, HashSet};
+    let mut output = HashMap::new();
+    if unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_err() {
+        return output;
+    }
+    let _apartment = Apartment;
+    let mut seen = HashSet::new();
+    for attempt in 0..=3 {
+        if attempt > 0 {
+            thread::sleep(Duration::from_millis(40))
+        }
+        let Ok(list) = RawGameController::RawGameControllers() else {
+            break;
+        };
+        let Ok(len) = list.Size() else { break };
+        if len == 0 {
+            continue;
+        }
+        for i in 0..len {
+            let Ok(p) = list.GetAt(i) else { continue };
+            if p.IsWireless().ok() != Some(true) {
+                continue;
+            }
+            let (Ok(v), Ok(m)) = (p.HardwareVendorId(), p.HardwareProductId()) else {
+                continue;
+            };
+            let id = crate::database::Id(v, m);
+            if !seen.insert(id) {
+                output.remove(&id);
+                continue;
+            }
+            if let Some(value) = p
+                .TryGetBatteryReport()
+                .ok()
+                .and_then(|b| report(b, Method::GameController))
+            {
+                output.insert(id, value);
+            }
+        }
+        break;
+    }
+    output
+}
 struct Pad {
     pid: u16,
     id: String,
@@ -91,7 +136,11 @@ fn collect(targets: &[(String, u16)]) -> Vec<Pad> {
             scan.push(Pad {
                 pid,
                 id,
-                battery: report(&pad).unwrap_or(Reading::Connected),
+                battery: pad
+                    .TryGetBatteryReport()
+                    .ok()
+                    .and_then(|b| report(b, Method::Xbox))
+                    .unwrap_or(Reading::Connected),
             });
         }
         result = scan;
@@ -141,6 +190,7 @@ fn associate(targets: Vec<(String, u16)>, mut pads: Vec<Pad>) -> Vec<Peripheral>
                 kind: Kind::Gamepad,
                 source: Source::Xbox,
                 adapter: None,
+                diagnostic: None,
                 reading,
                 cached: None,
             }

@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "receivers": [
+    {
+      "id": "046d:c547", "name": "罗技 LIGHTSPEED", "kind": "mouse",
+      "protocol": "logitech_hidpp", "interface": ["ff00", "0002", 20, 20],
+      "verification": "verified"
+    },
+    {
+      "id": "1532:0565", "name": "雷蛇 BlackShark V2 HS", "kind": "headset",
+      "protocol": "razer_blackshark", "interface": ["ff14", "0001", 64, 64],
+      "verification": "verified"
+    },
+    {
+      "id": "36b0:3002", "name": "EVO80", "kind": "keyboard", "requires_name": "evo80",
+      "protocol": "evo_via", "interface": ["ff60", "0061", 33, 33],
+      "verification": "timeout"
+    }
+  ],
+  "controllers": [
+    {"id":"054c:0ce6","name":"DualSense","protocol":"dualsense","verification":"pending"},
+    {"id":"054c:0df2","name":"DualSense Edge","protocol":"dualsense","verification":"pending"},
+    {"id":"054c:05c4","name":"DualShock 4","protocol":"dualshock4","verification":"pending"},
+    {"id":"054c:09cc","name":"DualShock 4 v2","protocol":"dualshock4","verification":"pending"},
+    {"id":"057e:2006","name":"Joy-Con (L)","protocol":"switch","verification":"pending"},
+    {"id":"057e:2007","name":"Joy-Con (R)","protocol":"switch","verification":"pending"},
+    {"id":"057e:2009","name":"Switch Pro","protocol":"switch","verification":"pending"}
+  ],
+  "xbox_receivers": ["045e:02fe", "045e:02e6"]
+}

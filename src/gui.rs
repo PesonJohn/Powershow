@@ -93,12 +93,22 @@ fn snapshot(m: &Model) -> serde_json::Value {
             json!({"id":format!("{:016x}",crate::state::history_key(&d.key)),"name":d.name,
             "kind":d.kind.title(),"source":d.source.title(),"status":status,"level":level.and_then(Level::percent),
             "precision":level.map(Level::precision),"estimated":matches!(level,Some(Level::Approx(_))),
+            "report":{
+                "history":if level.is_none() {
+                    m.last_reading(d).map(|(n,at)|json!({"value":n.label(),"at":at}))
+                } else {None},
+                "system":if level.is_none() {d.cached} else {None},
+                "detail":d.diagnostic.as_ref().map(|x|x.detail.clone()).or_else(||match d.adapter {
+                    Some(crate::battery::Adapter::Receiver(p))=>Some(p.description()),
+                    _=>None,
+                })
+            },
             "charge":charge.map(Charge::title),"charging":charge==Some(Charge::Charging),
             "low":charge==Some(Charge::Discharging) && level.and_then(Level::percent).is_some_and(|n|n<=20),"value":d.value(),"caption":m.caption(d),"explain":d.explain()})
         })
         .collect();
     json!({"devices":devices,"updated":m.updated,"busy":m.busy,"failed":m.failed,
-        "startup":m.startup,"alerts":!m.muted,"version":env!("CARGO_PKG_VERSION")})
+        "localProfiles":crate::database::DB.local.ok(),"startup":m.startup,"alerts":!m.muted,"version":env!("CARGO_PKG_VERSION")})
 }
 
 #[tauri::command]
@@ -147,6 +157,35 @@ mod tests {
         assert!(serde_json::from_str::<Action>("\"run\"").is_err());
     }
     #[test]
+    fn basic_reports_are_informational_only() {
+        use crate::battery::{Kind, Peripheral, Source};
+        let mut m = Model::default();
+        m.current.push(Peripheral {
+            key: "not-a-public-id".into(),
+            name: "Wireless Controller".into(),
+            kind: Kind::Gamepad,
+            adapter: None,
+            source: Source::Bluetooth,
+            reading: Reading::Unsupported,
+            cached: None,
+            diagnostic: Some(crate::controller::Diagnostic {
+                detail: "054C:09CC · HID 547 B".into(),
+                note: "basic",
+                basic_sony: true,
+            }),
+        });
+        let d = &snapshot(&m)["devices"][0];
+        assert_eq!(d["report"]["detail"], "054C:09CC · HID 547 B");
+        assert_eq!(d["explain"], "basic");
+        assert!(d["level"].is_null());
+        assert!(!d.to_string().contains("not-a-public-id"));
+        assert!(serde_json::from_value::<Action>(json!({"sony":d["id"]})).is_err());
+        assert!(matches!(
+            serde_json::from_value::<Action>(json!("refresh")),
+            Ok(Action::Refresh)
+        ));
+    }
+    #[test]
     fn live_ordinal_and_estimated_are_distinct() {
         use crate::battery::{Kind, Method, Peripheral, Source};
         let mut m = Model::default();
@@ -155,6 +194,7 @@ mod tests {
             name: "Pad".into(),
             kind: Kind::Gamepad,
             adapter: None,
+            diagnostic: None,
             source: Source::Bluetooth,
             cached: None,
             reading: Reading::Live(Level::Steps(3, 4), Charge::Discharging, Method::Nintendo),
@@ -180,6 +220,7 @@ mod tests {
             name: "Headset".into(),
             kind: Kind::Headset,
             adapter: None,
+            diagnostic: None,
             source: Source::Bluetooth,
             reading: Reading::Offline,
             cached: Some(12),
@@ -189,6 +230,28 @@ mod tests {
         assert!(device["level"].is_null());
         assert_eq!(device["status"], "offline");
         assert_eq!(device["caption"], "系统记录 12%");
+        assert_eq!(device["report"]["system"], 12);
+        assert!(device["report"]["history"].is_null());
+        let mut live = m.current[0].clone();
+        live.reading = Reading::Live(
+            Level::Approx(45),
+            Charge::Discharging,
+            crate::battery::Method::GameController,
+        );
+        let offline = m.current[0].clone();
+        m.update(Some(vec![live]));
+        let fresh = snapshot(&m);
+        assert!(fresh["devices"][0]["report"]["system"].is_null());
+        let at = m.updated;
+        m.update(Some(vec![offline]));
+        let stale = snapshot(&m);
+        let device = &stale["devices"][0];
+        assert_eq!(
+            device["report"]["history"],
+            json!({"value":"约 45%","at":at})
+        );
+        assert_eq!(device["report"]["system"], 12);
+        assert!(device["level"].is_null());
         assert!(!payload.to_string().contains("raw-container-id"));
     }
 }

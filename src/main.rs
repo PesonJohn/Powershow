@@ -2,10 +2,13 @@
 mod battery;
 mod ble;
 mod controller;
+mod database;
 mod discover;
 mod gamepad;
 mod gui;
 mod hid;
+mod protocols;
+mod receivers;
 mod state;
 use battery::Peripheral;
 use state::Model;
@@ -294,6 +297,12 @@ fn main() {
         return;
     }
     if args.iter().any(|s| s == "--check") {
+        if args.iter().any(|s| s == "--verbose") {
+            match database::DB.local {
+                Ok(n) => println!("已加载 {n} 条本地手柄规则"),
+                Err(()) => println!("手柄补充规则无效，已使用内置库"),
+            };
+        }
         let Some(items) = battery::poll(args.iter().any(|s| s == "--verbose"), true, &[]) else {
             eprintln!("设备枚举失败");
             std::process::exit(1)

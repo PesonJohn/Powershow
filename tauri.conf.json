@@ -1,6 +1,6 @@
 {
   "productName": "PowerShow",
-  "version": "0.4.0",
+  "version": "0.6.0",
   "identifier": "app.powershow.desktop",
   "build": {
     "frontendDist": "web-dist",

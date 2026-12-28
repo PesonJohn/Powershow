@@ -290,26 +290,12 @@ fn identify(info: Info, key: String) -> Option<Peripheral> {
     } else if info.present && info.connected != Some(false) {
         let available =
             info.standard || info.controller || wireless(&name) || wireless(&info.usb_name);
-        match info.model.as_str() {
-            "vid_046d&pid_c547" => {
-                adapter = Some(Adapter::Logi);
-                kind = Kind::Mouse;
-                name = "罗技 LIGHTSPEED".into();
-            }
-            "vid_1532&pid_0565" => {
-                adapter = Some(Adapter::Razer);
-                kind = Kind::Headset;
-                name = "雷蛇 BlackShark V2 HS".into();
-            }
-            "vid_36b0&pid_3002" if info.usb_name.to_ascii_lowercase().contains("evo80") => {
-                adapter = Some(Adapter::Evo);
-                kind = Kind::Keyboard;
-                name = "EVO80".into();
-            }
-            _ if info.level.is_none() && (!available || info.category.starts_with("Network")) => {
-                return None
-            }
-            _ => {}
+        if let Some(profile) = crate::database::DB.receiver(&info.model, &info.usb_name) {
+            adapter = Some(Adapter::Receiver(profile));
+            kind = profile.kind;
+            name = profile.name.clone();
+        } else if info.level.is_none() && (!available || info.category.starts_with("Network")) {
+            return None;
         }
         if adapter.is_some() {
             Source::Radio
@@ -319,7 +305,7 @@ fn identify(info: Info, key: String) -> Option<Peripheral> {
     } else {
         return None;
     };
-    if info.controller {
+    if info.controller && adapter.is_none() {
         kind = Kind::Gamepad;
         adapter = Some(Adapter::Controller);
     }
@@ -361,6 +347,7 @@ fn identify(info: Info, key: String) -> Option<Peripheral> {
         source,
         reading,
         cached,
+        diagnostic: None,
     })
 }
 // A receiver and a controller are separate Windows containers. The adapter
@@ -369,10 +356,8 @@ fn is_xbox_adapter(info: &Info) -> bool {
     info.present
         && info.connected == Some(true)
         && info.model.starts_with("vid_045e&pid_")
-        && (matches!(
-            info.model.as_str(),
-            "vid_045e&pid_02fe" | "vid_045e&pid_02e6"
-        ) || info.name.to_lowercase().contains("xbox wireless adapter")
+        && (crate::database::DB.xbox(&info.model)
+            || info.name.to_lowercase().contains("xbox wireless adapter")
             || info.usb_name.eq_ignore_ascii_case("XBOX ACC"))
 }
 
@@ -430,7 +415,11 @@ pub fn scan() -> Option<Snapshot> {
     for p in &ports {
         if let Some(info) = inventory.get_mut(&p.container) {
             info.standard |= p.standard;
-            info.controller |= p.controller.is_some();
+            info.controller |= p.gamepad
+                && (p.profile.is_some()
+                    || info.bt
+                    || wireless(&info.name)
+                    || wireless(&info.usb_name));
         }
     }
     let mut found: Vec<_> = inventory
@@ -446,10 +435,32 @@ pub fn scan() -> Option<Snapshot> {
     })
 }
 pub fn changed(previous: &[Peripheral]) -> bool {
-    let Some(Snapshot { devices: next, .. }) = scan() else {
+    let Some(Snapshot {
+        devices: next,
+        ports,
+        ..
+    }) = scan()
+    else {
         return false;
     };
-    differs(previous, &next)
+    if differs(previous, &next) {
+        return true;
+    }
+    // A game or another app can start full reports without a PnP event.
+    // Only recheck a controller that was sending basic Bluetooth input.
+    previous.iter().filter(|p| waiting_for_battery(p)).any(|p| {
+        next.iter()
+            .any(|n| n.key == p.key && n.reading != Reading::Offline)
+            && ports
+                .iter()
+                .filter(|h| h.gamepad && h.container == p.key)
+                .any(|h| h.controller_reading(p.source, &mut None).is_some())
+    })
+}
+fn waiting_for_battery(p: &Peripheral) -> bool {
+    p.source == Source::Bluetooth
+        && p.reading == Reading::Unsupported
+        && p.diagnostic.as_ref().is_some_and(|d| d.basic_sony)
 }
 fn differs(previous: &[Peripheral], next: &[Peripheral]) -> bool {
     next.iter().any(|d| {
@@ -486,6 +497,38 @@ mod tests {
                 && matches!(d.reading, Reading::Live(Level::Approx(0..=100), ..))),
             "no live Xbox Wireless Adapter battery"
         );
+    }
+    #[test]
+    fn only_recheck_basic_bluetooth_controllers_without_a_reading() {
+        let mut d = identify(
+            Info {
+                bt: true,
+                connected: Some(true),
+                controller: true,
+                name: "Wireless Controller".into(),
+                ..Info::default()
+            },
+            "pad".into(),
+        )
+        .unwrap();
+        assert!(!waiting_for_battery(&d));
+        d.diagnostic = Some(crate::controller::Diagnostic {
+            basic_sony: true,
+            note: "basic",
+            detail: String::new(),
+        });
+        assert!(waiting_for_battery(&d));
+        d.source = Source::Usb;
+        assert!(!waiting_for_battery(&d));
+        d.source = Source::Bluetooth;
+        d.reading = Reading::Live(
+            Level::Approx(55),
+            crate::battery::Charge::Unknown,
+            Method::Sony,
+        );
+        assert!(!waiting_for_battery(&d));
+        d.reading = Reading::Offline;
+        assert!(!waiting_for_battery(&d));
     }
     #[test]
     fn receiver_detection_needs_a_live_non_bluetooth_gamepad() {

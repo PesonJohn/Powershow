@@ -1,6 +1,7 @@
 use crate::{
     battery::{Charge, Level, Method, Reading, Source},
-    controller::Controller,
+    controller::{self, Diagnostic},
+    database::{Id, PadProfile, DB},
 };
 use std::{
     mem::zeroed,
@@ -8,7 +9,11 @@ use std::{
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
-    Devices::{DeviceAndDriverInstallation::*, HumanInterfaceDevice::*},
+    Devices::{
+        DeviceAndDriverInstallation::*,
+        HumanInterfaceDevice::*,
+        Properties::{DEVPKEY_Device_InstanceId, DEVPROP_TYPE_STRING},
+    },
     Foundation::*,
     Storage::FileSystem::*,
     System::{Threading::*, IO::*},
@@ -31,7 +36,9 @@ pub struct Port {
     pub input: usize,
     pub output: usize,
     pub standard: bool,
-    pub controller: Option<Controller>,
+    pub gamepad: bool,
+    pub id: Option<Id>,
+    pub profile: Option<PadProfile>,
 }
 fn charge(flags: &[u16]) -> Charge {
     match (
@@ -107,6 +114,27 @@ fn open(path: &[u16], access: u32) -> Option<Handle> {
         (h != INVALID_HANDLE_VALUE).then(|| Handle(h))
     }
 }
+fn instance(path: &[u16]) -> Option<String> {
+    let mut words = [0u16; 512];
+    let mut len = std::mem::size_of_val(&words) as u32;
+    let mut typ = 0;
+    if unsafe {
+        CM_Get_Device_Interface_PropertyW(
+            path.as_ptr(),
+            &DEVPKEY_Device_InstanceId,
+            &mut typ,
+            words.as_mut_ptr().cast(),
+            &mut len,
+            0,
+        )
+    } != CR_SUCCESS
+        || typ != DEVPROP_TYPE_STRING
+    {
+        return None;
+    }
+    let n = words.iter().position(|&v| v == 0)?;
+    Some(String::from_utf16_lossy(&words[..n]).to_ascii_lowercase())
+}
 pub fn enumerate(nodes: &std::collections::HashMap<String, String>) -> Option<Vec<Port>> {
     unsafe {
         let mut guid = zeroed();
@@ -125,11 +153,15 @@ pub fn enumerate(nodes: &std::collections::HashMap<String, String>) -> Option<Ve
             let Some((id, _)) = name.trim_start_matches(r"\\?\").rsplit_once("#{") else {
                 continue;
             };
-            let Some(container) = nodes.get(&id.replace('#', "\\")) else {
-                continue;
-            };
             let mut path = s.to_vec();
             path.push(0);
+            let fallback = id.replace('#', "\\");
+            let key = instance(&path)
+                .filter(|k| nodes.contains_key(k))
+                .unwrap_or(fallback);
+            let Some(container) = nodes.get(&key) else {
+                continue;
+            };
             let Some(h) = open(&path, 0) else { continue };
             let mut data = 0;
             if HidD_GetPreparsedData(h.0, &mut data) == 0 {
@@ -146,16 +178,20 @@ pub fn enumerate(nodes: &std::collections::HashMap<String, String>) -> Option<Ve
             }
             let mut attr: HIDD_ATTRIBUTES = zeroed();
             attr.Size = std::mem::size_of::<HIDD_ATTRIBUTES>() as u32;
-            let controller = if caps.UsagePage == 1
-                && matches!(caps.Usage, 4 | 5)
-                && HidD_GetAttributes(h.0, &mut attr) != 0
+            let gamepad = caps.UsagePage == 1 && matches!(caps.Usage, 4 | 5);
+            let id = if HidD_GetAttributes(h.0, &mut attr) != 0
+                && attr.VendorID != 0
+                && attr.ProductID != 0
             {
-                Controller::identify(attr.VendorID, attr.ProductID, caps.UsagePage, caps.Usage)
+                Some(Id(attr.VendorID, attr.ProductID))
             } else {
-                None
+                Id::from_node(&key)
             };
+            let profile = id.filter(|_| gamepad).and_then(|id| DB.pad(id));
             all.push(Port {
-                controller,
+                gamepad,
+                id,
+                profile,
                 standard,
                 path,
                 container: container.clone(),
@@ -175,23 +211,107 @@ pub struct Device<'a> {
     timeout: std::cell::Cell<bool>,
 }
 impl Port {
-    pub fn controller_reading(&self, source: Source) -> Option<Reading> {
-        let controller = self.controller?;
-        if !(49..=512).contains(&self.input) {
+    // Open a shared, read-only handle. Accept the reports already being
+    // transmitted without triggering a different mode on the controller.
+    pub fn controller_reading(
+        &self,
+        source: Source,
+        diag: &mut Option<Diagnostic>,
+    ) -> Option<Reading> {
+        if !self.gamepad {
             return None;
         }
-        let d = Device {
-            handle: open(&self.path, GENERIC_READ)?,
-            port: self,
-            debug: false,
-            timeout: std::cell::Cell::new(false),
+        let protocol = self.profile.map(|p| p.protocol);
+        let model = self
+            .id
+            .map(|Id(v, p)| format!("{v:04X}:{p:04X}"))
+            .unwrap_or_else(|| "ID 未知".into());
+        let mut info = Diagnostic {
+            detail: format!(
+                "{} · {} · HID {} B",
+                model,
+                self.profile
+                    .map(|p| if p.builtin {
+                        p.protocol.title().to_owned()
+                    } else {
+                        format!("{}（本地规则）", p.protocol.title())
+                    })
+                    .unwrap_or_else(|| "通用手柄".into()),
+                self.input
+            ),
+            note: "未能打开手柄接口。可能被其他程序独占，或设备已断开。",
+            basic_sony: false,
+        };
+        let read = || -> Option<Device<'_>> {
+            Some(Device {
+                handle: open(&self.path, GENERIC_READ)?,
+                port: self,
+                debug: false,
+                timeout: std::cell::Cell::new(false),
+            })
+        };
+        if !(1..=4096).contains(&self.input) {
+            info.note = "手柄未声明可用的输入报告。";
+            *diag = Some(info);
+            return None;
+        }
+        let Some(d) = read() else {
+            *diag = Some(info);
+            return None;
         };
         let mut buf = vec![0; self.input];
-        for _ in 0..3 {
-            let n = d.transfer(&mut buf, false, 120)?;
-            if let Some(r) = controller.parse(source, &buf[..n]) {
-                return Some(r);
+        let mut basic = false;
+        let mut invalid = false;
+        let mut last = None;
+        // Limit total time even if the controller interleaves different reports.
+        let end = Instant::now() + Duration::from_millis(220);
+        for _ in 0..24 {
+            let ms = end
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .min(120) as u32;
+            if ms == 0 {
+                break;
             }
+            let Some(n) = d.transfer(&mut buf, Transfer::Input, ms) else {
+                break;
+            };
+            if n == 0 || n > buf.len() {
+                break;
+            }
+            last = Some((buf[0], n));
+            if let Some(value) = controller::decode(protocol, source, &buf[..n]) {
+                info.detail.push_str(&format!(" · 0x{:02X}", buf[0]));
+                info.note = "已收到有效手柄电池报告。";
+                *diag = Some(info);
+                return Some(value);
+            }
+            if source == Source::Bluetooth && buf[0] == 1 {
+                basic = true
+            } else if matches!(buf[0], 0x11..=0x19 | 0x31) {
+                invalid = true
+            }
+        }
+        if let Some((id, n)) = last {
+            info.detail.push_str(&format!(" · 0x{id:02X} / {n} B"))
+        }
+        info.basic_sony = basic
+            && !invalid
+            && matches!(
+                protocol,
+                Some(controller::Controller::DualSense | controller::Controller::DualShock4)
+            );
+        info.note = if invalid {
+            "手柄发来的电量数据未通过校验，已忽略。请稍后刷新。"
+        } else if info.basic_sony {
+            "当前蓝牙模式只提供按键和摇杆信息。PowerShow 会自动检查电量，也可以用 USB 数据线连接后查看。"
+        } else if last.is_none() {
+            "手柄接口已打开，但未收到输入报告。请唤醒手柄并刷新。"
+        } else {
+            "已收到手柄数据，暂时没有匹配的电量格式。"
+        };
+        if diag.as_ref().is_none_or(|prev| !prev.basic_sony) {
+            *diag = Some(info)
         }
         None
     }
@@ -292,12 +412,17 @@ fn hid_strength_respects_logical_range() {
     assert_eq!(percent(0, 0, 0), None);
 }
 
+#[derive(Clone, Copy)]
+enum Transfer {
+    Input,
+    Output,
+}
 impl Device<'_> {
     pub fn timed_out(&self) -> bool {
         self.timeout.get()
     }
     // Each request has its own event. Never let the OS retain a pointer to a dropped buffer.
-    fn transfer(&self, buf: &mut [u8], write: bool, ms: u32) -> Option<usize> {
+    fn transfer(&self, buf: &mut [u8], op: Transfer, ms: u32) -> Option<usize> {
         unsafe {
             let raw = CreateEventW(null(), 1, 0, null());
             if raw == 0 {
@@ -307,10 +432,11 @@ impl Device<'_> {
             let mut ov: OVERLAPPED = zeroed();
             ov.hEvent = event.0;
             let h = self.handle.0;
-            let ok = if write {
-                WriteFile(h, buf.as_ptr(), buf.len() as _, null_mut(), &mut ov)
-            } else {
-                ReadFile(h, buf.as_mut_ptr(), buf.len() as _, null_mut(), &mut ov)
+            let ok = match op {
+                Transfer::Output => WriteFile(h, buf.as_ptr(), buf.len() as _, null_mut(), &mut ov),
+                Transfer::Input => {
+                    ReadFile(h, buf.as_mut_ptr(), buf.len() as _, null_mut(), &mut ov)
+                }
             };
             if ok == 0 {
                 if GetLastError() != ERROR_IO_PENDING {
@@ -322,7 +448,7 @@ impl Device<'_> {
                 if WaitForSingleObject(event.0, ms) != WAIT_OBJECT_0 {
                     self.timeout.set(true);
                     if self.debug {
-                        println!("timeout write={}", write)
+                        println!("timeout write={}", matches!(op, Transfer::Output))
                     }
                     CancelIoEx(h, &ov);
                     let mut done = 0;
@@ -343,7 +469,7 @@ impl Device<'_> {
         }
         let mut out = vec![0; self.port.output];
         out[..cmd.len()].copy_from_slice(cmd);
-        if self.transfer(&mut out, true, 1200)? != out.len() {
+        if self.transfer(&mut out, Transfer::Output, 1200)? != out.len() {
             return None;
         }
         let until = Instant::now() + Duration::from_millis(1100);
@@ -351,7 +477,7 @@ impl Device<'_> {
         while Instant::now() < until {
             let n = self.transfer(
                 &mut buf,
-                false,
+                Transfer::Input,
                 until.saturating_duration_since(Instant::now()).as_millis() as u32,
             )?;
             if self.debug {
