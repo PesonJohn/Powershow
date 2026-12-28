@@ -1,0 +1,9 @@
+/target/
+/.cargo-local/
+/dist/
+/.rust-local/
+/.npm-local/
+/node_modules/
+/web-dist/
+/gen/
+*.log

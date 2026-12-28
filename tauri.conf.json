@@ -1,0 +1,47 @@
+{
+  "productName": "PowerShow",
+  "version": "0.4.0",
+  "identifier": "app.powershow.desktop",
+  "build": {
+    "frontendDist": "web-dist",
+    "beforeBuildCommand": "npm run build"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "PowerShow",
+        "width": 970,
+        "height": 680,
+        "minWidth": 740,
+        "minHeight": 540,
+        "center": true,
+        "visible": false,
+        "backgroundColor": "#F6F8F9",
+        "dragDropEnabled": false
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src ipc: http://ipc.localhost",
+      "capabilities": [
+        {
+          "identifier": "main-ui",
+          "windows": [
+            "main"
+          ],
+          "permissions": [
+            "core:event:allow-listen",
+            "core:event:allow-unlisten",
+            "core:window:allow-close"
+          ]
+        }
+      ]
+    }
+  },
+  "bundle": {
+    "active": false,
+    "icon": [
+      "icons/icon.ico"
+    ]
+  }
+}
